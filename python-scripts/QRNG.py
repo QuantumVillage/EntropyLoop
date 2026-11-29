@@ -13,6 +13,12 @@ TARGET_FREQ = 250_000_000  # 250 MHz System Clock
 BATCH_SIZE = 1024          # Samples per batch
 LAG_DEPTH = 12             # Compare current sample vs 12 samples ago
 
+# SP 800-90B health tests on raw 12-bit samples (see docs/HEALTH_TESTS.md).
+# Cutoffs for claimed H = 4 bits/sample, alpha = 2^-40 (tools/ht_cutoffs.py).
+RCT_CUTOFF = 11            # Repetition Count Test
+APT_CUTOFF = 78            # Adaptive Proportion Test
+APT_WINDOW = 512
+
 # ----------------------------------------------------------------------------
 # PIO PROGRAM
 # ----------------------------------------------------------------------------
@@ -39,6 +45,13 @@ def core1_entry():
     # Ring buffer history
     history = [0] * LAG_DEPTH
     hist_head = 0
+
+    # Health-test state (persists across batches)
+    rct_val, rct_run = -1, 0
+    apt_val, apt_cnt, apt_pos = -1, 0, 0
+    started = False
+    rct_fails = 0
+    apt_fails = 0
     
     print("Core 1: Processing Entropy & Hashing.")
     
@@ -64,6 +77,7 @@ def core1_entry():
         
         # Prepare bytes for hashing (1024 samples * 2 bytes = 2048 bytes)
         batch_bytes = bytearray(BATCH_SIZE * 2)
+        ht_fail = 0  # bit 1 = RCT, bit 2 = APT
         
         for i in range(BATCH_SIZE):
             val = batch[i] & 0xFFF
@@ -71,6 +85,27 @@ def core1_entry():
             # Update Min/Max
             if val < min_val: min_val = val
             if val > max_val: max_val = val
+
+            # Repetition Count Test (SP 800-90B 4.4.1)
+            if val == rct_val:
+                rct_run += 1
+                if rct_run >= RCT_CUTOFF:
+                    ht_fail |= 1
+                    rct_fails += 1
+                    rct_run = 1
+            else:
+                rct_val, rct_run = val, 1
+
+            # Adaptive Proportion Test (SP 800-90B 4.4.2)
+            if apt_pos == 0:
+                apt_val, apt_cnt = val, 1
+            elif val == apt_val:
+                apt_cnt += 1
+                if apt_cnt >= APT_CUTOFF:
+                    ht_fail |= 2
+                    apt_fails += 1
+                    apt_cnt = 0
+            apt_pos = (apt_pos + 1) % APT_WINDOW
             
             # Lagged Derivative Calculation
             old_val = history[hist_head]
@@ -86,6 +121,24 @@ def core1_entry():
             # Store raw sample in bytearray (Little Endian)
             batch_bytes[2*i] = val & 0xFF
             batch_bytes[2*i+1] = (val >> 8) & 0xFF
+
+        # Start-up test (SP 800-90B 4.3): the first batch must pass and is discarded
+        if not started:
+            if ht_fail:
+                print("HEALTH: startup FAIL, retrying")
+            else:
+                started = True
+                print("HEALTH: startup OK | H: 4 | RCT C: %d | APT C: %d/%d"
+                      % (RCT_CUTOFF, APT_CUTOFF, APT_WINDOW))
+            rct_fails = apt_fails = 0
+            continue
+
+        # A batch with any health-test failure is dropped, never hashed or output
+        if ht_fail:
+            which = (" RCT" if ht_fail & 1 else "") + (" APT" if ht_fail & 2 else "")
+            print("HEALTH: FAIL%s | R: %4d | RCT fails: %d | APT fails: %d"
+                  % (which, max_val - min_val, rct_fails, apt_fails))
+            continue
 
         # Calculate Min-Entropy
         min_entropy = 10.0 - math.log2(max_count) if max_count > 0 else 0.0
@@ -139,8 +192,10 @@ def main():
     while True:
         current_batch = []
         for _ in range(BATCH_SIZE):
-            # Read ADC (MicroPython returns 16-bit 0-65535)
-            val = adc.read_u16()
+            # read_u16() scales the 12-bit reading to 16 bits as
+            # (raw << 4) | (raw >> 8). Shift back to get the raw 12-bit value;
+            # masking with 0xFFF would rotate its bits instead.
+            val = adc.read_u16() >> 4
             current_batch.append(val)
             
             # Jitter: busy_wait_us_32(1 + (adc_read() & 0x03))
